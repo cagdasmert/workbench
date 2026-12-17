@@ -377,9 +377,17 @@ def h_models(q: dict) -> dict:
     name_filter = _one(q, "filter", "").lower()
     task = _one(q, "task", "")
     tag = mc.TASK_ALIASES.get(task, task) if task else None
+    location = _one(q, "location", "")
+    if location and location not in cfg.roots:
+        raise ApiError(
+            f"unknown location {location!r}; valid locations: " + ", ".join(cfg.roots),
+            status=400,
+        )
 
     models, unavailable = [], []
     for name, root in cfg.roots.items():
+        if location and name != location:
+            continue
         if not root.exists():
             unavailable.append(name)
             continue
@@ -1081,7 +1089,7 @@ def _str_list(body: dict, key: str) -> list[str] | None:
     return v
 
 
-def h_search(body: dict) -> dict:
+def h_vault_search(body: dict) -> dict:
     query = body.get("query")
     if not isinstance(query, str) or not query.strip():
         raise ApiError("query must be a non-empty string")
@@ -1275,7 +1283,7 @@ class Handler(BaseHTTPRequestHandler):
                 return {"cancelling": job.id}
 
         if method == "POST" and rest == ["search"]:
-            return h_search(body)
+            return h_vault_search(body)
         if method == "POST" and rest == ["embed"]:
             return h_embed(body)
 
