@@ -8,6 +8,7 @@ routes run as job subprocesses.
 |---|---|---|
 | `modelctl.py` | the catalog: `pull`, `mv`, `rm`, `ls`, `resolve()` | everything |
 | `modelctld.py` | HTTP routes, jobs, the embed worker | every daemon-backed plugin |
+| `mcp_mount.py` | `POST /mcp`: S2 (`modelctl_mcp`) served in-process | MCP clients (sesli) |
 | `asr.py` | mlx-whisper, parakeet-mlx | `transcribe` |
 | `embed.py` | chunker, SQLite index, search worker | `vault-search` |
 | `text.py` | mlx-lm | `vault-search` (answer fallback) |
@@ -29,6 +30,19 @@ Only the source is here. The environment and personal data are not in the repo:
   committed.
 
 The daemon runs whatever is checked out here. Restart `modelctl serve` after switching branches.
+
+## `/mcp`
+
+`POST /mcp` serves S2, the `modelctl_mcp` MCP server (spec 2026-07-28, stateless), in-process.
+The daemon's guard runs first; S2 then reaches the `/v1` routes directly, not over HTTP.
+S2 lives in `~/work/WS/modelctl-mcp` and is installed editable into the daemon's venv:
+
+```bash
+uv pip install -e ~/work/WS/modelctl-mcp --python ~/work/tools/huggingface/.venv/bin/python
+launchctl kickstart -k gui/$(id -u)/org.cagdasmert.modelctld
+```
+
+Without it, `/mcp` answers 503 with that command as its hint, and every `/v1` route works as before.
 
 ## Tests
 

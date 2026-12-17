@@ -70,24 +70,24 @@ class SearchRouteTest(unittest.TestCase):
         for body in ({}, {"query": ""}, {"query": "  "}, {"query": "x", "folders": "a"},
                      {"query": "x", "limit": "8"}, {"query": "x", "folders": [1]}):
             with self.assertRaises(d.ApiError, msg=body):
-                d.h_search(body)
+                d.h_vault_search(body)
         self.assertEqual(self.sent, [])
 
     def test_per_note_is_validated_and_forwarded(self) -> None:
         with self.assertRaises(d.ApiError):
-            d.h_search({"query": "x", "per_note": "3"})
-        d.h_search({"query": "x", "per_note": 3})
+            d.h_vault_search({"query": "x", "per_note": "3"})
+        d.h_vault_search({"query": "x", "per_note": 3})
         self.assertEqual(self.sent[-1]["per_note"], 3)
 
     def test_forwards_and_strips_ok(self) -> None:
-        out = d.h_search({"query": "kedi", "limit": 3, "folders": ["A"]})
+        out = d.h_vault_search({"query": "kedi", "limit": 3, "folders": ["A"]})
         self.assertEqual(self.sent[0], {"op": "search", "query": "kedi", "limit": 3, "folders": ["A"]})
         self.assertEqual(out, {"hits": [], "model": "m", "took_ms": 1})
 
     def test_worker_errors_keep_status_and_hint(self) -> None:
         self.reply = {"ok": False, "status": 404, "error": "no folders", "hint": "index one"}
         with self.assertRaises(d.ApiError) as cm:
-            d.h_search({"query": "kedi"})
+            d.h_vault_search({"query": "kedi"})
         self.assertEqual((cm.exception.status, cm.exception.hint), (404, "index one"))
 
     def test_embed_validation(self) -> None:
