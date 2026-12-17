@@ -37,6 +37,10 @@ Design notes
   loads only in the subprocess), then run as a job like a pull. `image` jobs run
   one at a time, whatever the model. The rest answer 501 until their scripts
   exist; the namespace was claimed early so clients never reshaped.
+* **`POST /mcp` is S2 (`modelctl_mcp`), mounted in-process.** The guard above
+  runs first, then mcp_mount.py hands the request to S2, which reaches the
+  `/v1` routes through `route()` directly rather than over HTTP. S2 is imported
+  on the first `/mcp` call; without it `/mcp` answers 503 and `/v1` is untouched.
 
 Usage
 -----
@@ -65,12 +69,16 @@ from typing import NoReturn
 from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Run as a script this module is `__main__`; alias it so `import modelctld` (mcp_mount does)
+# gets this copy, with its JOBS, rather than loading a second one.
+sys.modules.setdefault("modelctld", sys.modules[__name__])
 
 import asr  # noqa: E402  -- cheap: validation and rendering only, MLX loads in the subprocess
 import text as textgen  # noqa: E402  -- cheap: validation only, mlx_lm loads in the subprocess
 import embed  # noqa: E402  -- cheap: chunker and store are stdlib; torch loads in the subprocess
 import image as imagegen  # noqa: E402  -- cheap: families and validation; mflux loads in the subprocess
 import modelctl as mc  # noqa: E402
+import mcp_mount  # noqa: E402  -- free: modelctl_mcp is imported on the first /mcp call
 
 DEFAULT_PORT = 8077
 MAX_JOB_LINES = 400
@@ -1152,6 +1160,107 @@ def _bool(q: dict, key: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# routing
+# ---------------------------------------------------------------------------
+
+
+def route(method: str, parts: list[str], q: dict, body: dict):
+    """Every /v1 route. Module-level, so S2's in-process caller (mcp_mount) uses it too."""
+    if not parts or parts[0] != "v1":
+        raise ApiError("unknown route -- everything lives under /v1, plus POST /mcp", status=404)
+    rest = parts[1:]
+
+    if method == "GET" and rest == ["health"]:
+        return h_health()
+
+    if rest[:1] == ["catalog"]:
+        leaf = rest[1:]
+        if method == "GET":
+            if leaf == ["models"]:
+                return h_models(q)
+            if leaf == ["doctor"]:
+                return h_doctor()
+            if leaf == ["search"]:
+                return h_search(q)
+            if leaf == ["info"]:
+                return h_info(q)
+            if leaf == ["path"]:
+                return h_path(q)
+        if method == "POST":
+            if leaf == ["pull"]:
+                return h_pull(body)
+            if leaf == ["mv"]:
+                return h_mv(body)
+            if leaf == ["rm"]:
+                return h_rm(body)
+
+    if rest[:1] == ["jobs"]:
+        if method == "GET" and len(rest) == 1:
+            return {"jobs": [j.as_dict(include_log=False) for j in JOBS.all()]}
+        if method == "GET" and len(rest) == 2:
+            return JOBS.get(rest[1]).as_dict()
+        if method == "POST" and len(rest) == 3 and rest[2] == "cancel":
+            job = JOBS.get(rest[1])
+            if not job.cancel():
+                raise ApiError(f"job {job.id} is not running", status=409)
+            return {"cancelling": job.id}
+
+    if method == "POST" and rest == ["search"]:
+        return h_vault_search(body)
+    if method == "POST" and rest == ["embed"]:
+        return h_embed(body)
+
+    if rest[:1] == ["index"]:
+        leaf = rest[1:]
+        if leaf == ["folders"] and method == "GET":
+            return h_index_list()
+        if leaf == ["folders"] and method == "POST":
+            return h_index_add(body)
+        if leaf == ["refresh"] and method == "POST":
+            return h_index_refresh(body)
+        if len(leaf) == 2 and leaf[0] == "folders" and method == "DELETE":
+            return h_index_delete(unquote(leaf[1]))
+        # net.fetch has no DELETE, so the plugin removes through this.
+        if len(leaf) == 3 and leaf[0] == "folders" and leaf[2] == "remove" and method == "POST":
+            return h_index_delete(unquote(leaf[1]))
+
+    if rest[:2] == ["generate", "asr"]:
+        leaf = rest[2:]
+        if method == "GET" and leaf == ["probe"]:
+            return h_asr_probe(q)
+        if method == "POST" and leaf == []:
+            return h_asr(body)
+        if method == "POST" and leaf == ["save"]:
+            return h_asr_save(body)
+
+    if rest[:2] == ["generate", "image"]:
+        leaf = rest[2:]
+        if method == "GET" and leaf == ["models"]:
+            return h_image_models()
+        if method == "GET" and leaf == ["file"]:
+            return h_image_file(q)
+        if method == "POST" and leaf == []:
+            return h_image("generate", body)
+        if method == "POST" and leaf in (["edit"], ["upscale"]):
+            return h_image(leaf[0], body)
+        if method == "POST" and leaf == ["save"]:
+            return h_image_save(body)
+
+    if method == "POST" and rest == ["generate", "text"]:
+        return h_text(body)
+
+    if rest[:1] == ["generate"]:
+        raise ApiError(
+            "no runtime is wired up for this /v1/generate route yet",
+            status=501,
+            hint=("asr, text and image are live; tts and the rest mount under "
+                  "/v1/generate/* as their scripts land"),
+        )
+
+    raise ApiError(f"unknown route {method} /{'/'.join(parts)}", status=404)
+
+
+# ---------------------------------------------------------------------------
 # server
 # ---------------------------------------------------------------------------
 
@@ -1179,6 +1288,11 @@ class Handler(BaseHTTPRequestHandler):
             self._guard()
             url = urlparse(self.path)
             parts = [p for p in url.path.strip("/").split("/") if p]
+            if method == "POST" and parts == ["mcp"]:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                self._send_raw(*mcp_mount.handle(raw, dict(self.headers.items())))
+                return
             query = parse_qs(url.query)
             body = self._read_body() if method == "POST" else {}
             payload = self._route(method, parts, query, body)
@@ -1243,103 +1357,22 @@ class Handler(BaseHTTPRequestHandler):
         return parsed
 
     def _route(self, method: str, parts: list[str], q: dict, body: dict):
-        if not parts or parts[0] != "v1":
-            raise ApiError("unknown route -- everything lives under /v1", status=404)
-        rest = parts[1:]
-
-        if method == "GET" and rest == ["health"]:
-            return h_health()
-
-        if rest[:1] == ["catalog"]:
-            leaf = rest[1:]
-            if method == "GET":
-                if leaf == ["models"]:
-                    return h_models(q)
-                if leaf == ["doctor"]:
-                    return h_doctor()
-                if leaf == ["search"]:
-                    return h_search(q)
-                if leaf == ["info"]:
-                    return h_info(q)
-                if leaf == ["path"]:
-                    return h_path(q)
-            if method == "POST":
-                if leaf == ["pull"]:
-                    return h_pull(body)
-                if leaf == ["mv"]:
-                    return h_mv(body)
-                if leaf == ["rm"]:
-                    return h_rm(body)
-
-        if rest[:1] == ["jobs"]:
-            if method == "GET" and len(rest) == 1:
-                return {"jobs": [j.as_dict(include_log=False) for j in JOBS.all()]}
-            if method == "GET" and len(rest) == 2:
-                return JOBS.get(rest[1]).as_dict()
-            if method == "POST" and len(rest) == 3 and rest[2] == "cancel":
-                job = JOBS.get(rest[1])
-                if not job.cancel():
-                    raise ApiError(f"job {job.id} is not running", status=409)
-                return {"cancelling": job.id}
-
-        if method == "POST" and rest == ["search"]:
-            return h_vault_search(body)
-        if method == "POST" and rest == ["embed"]:
-            return h_embed(body)
-
-        if rest[:1] == ["index"]:
-            leaf = rest[1:]
-            if leaf == ["folders"] and method == "GET":
-                return h_index_list()
-            if leaf == ["folders"] and method == "POST":
-                return h_index_add(body)
-            if leaf == ["refresh"] and method == "POST":
-                return h_index_refresh(body)
-            if len(leaf) == 2 and leaf[0] == "folders" and method == "DELETE":
-                return h_index_delete(unquote(leaf[1]))
-            # net.fetch has no DELETE, so the plugin removes through this.
-            if len(leaf) == 3 and leaf[0] == "folders" and leaf[2] == "remove" and method == "POST":
-                return h_index_delete(unquote(leaf[1]))
-
-        if rest[:2] == ["generate", "asr"]:
-            leaf = rest[2:]
-            if method == "GET" and leaf == ["probe"]:
-                return h_asr_probe(q)
-            if method == "POST" and leaf == []:
-                return h_asr(body)
-            if method == "POST" and leaf == ["save"]:
-                return h_asr_save(body)
-
-        if rest[:2] == ["generate", "image"]:
-            leaf = rest[2:]
-            if method == "GET" and leaf == ["models"]:
-                return h_image_models()
-            if method == "GET" and leaf == ["file"]:
-                return h_image_file(q)
-            if method == "POST" and leaf == []:
-                return h_image("generate", body)
-            if method == "POST" and leaf in (["edit"], ["upscale"]):
-                return h_image(leaf[0], body)
-            if method == "POST" and leaf == ["save"]:
-                return h_image_save(body)
-
-        if method == "POST" and rest == ["generate", "text"]:
-            return h_text(body)
-
-        if rest[:1] == ["generate"]:
-            raise ApiError(
-                "no runtime is wired up for this /v1/generate route yet",
-                status=501,
-                hint=("asr, text and image are live; tts and the rest mount under "
-                      "/v1/generate/* as their scripts land"),
-            )
-
-        raise ApiError(f"unknown route {method} /{'/'.join(parts)}", status=404)
+        return route(method, parts, q, body)
 
     def _send(self, status: int, payload: dict | None) -> None:
         data = b"" if payload is None else json.dumps(payload, default=str).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+    def _send_raw(self, status: int, headers: list[tuple[str, str]], data: bytes) -> None:
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -1366,6 +1399,7 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str = "") ->
     print("           /v1/index/folders[/<name>] (GET, POST, DELETE)  /v1/index/folders/<name>/remove (POST)")
     print("           /v1/index/refresh (POST)")
     print("           /v1/search (POST)  /v1/embed (POST)")
+    print("           /mcp (POST, MCP 2026-07-28 -- S2, modelctl_mcp)")
     print("\nCtrl-C to stop.")
     try:
         httpd.serve_forever()
