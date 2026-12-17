@@ -35,12 +35,8 @@ class InProcessRoutes:
         parts = [p for p in urlparse(call.path).path.strip("/").split("/") if p]
         try:
             payload = d.route(call.method, parts, dict(call.query), call.body or {})
-        except d.ApiError as e:
-            return RouteResult(e.status, {"error": str(e), **({"hint": e.hint} if e.hint else {})})
-        except SystemExit as e:     # modelctl's die(); _dispatch answers it the same way
-            return RouteResult(500, {"error": str(e) or "modelctl exited"})
-        except Exception as e:  # noqa: BLE001
-            return RouteResult(500, {"error": f"{type(e).__name__}: {e}"})
+        except (SystemExit, Exception) as e:  # noqa: BLE001 -- the same mapping _dispatch uses
+            return RouteResult(*d.error_payload(e))
         # Round-trip as _send would, so S2 sees exactly what it would over HTTP (Paths as str).
         return RouteResult(200, json.loads(json.dumps(payload, default=str)))
 

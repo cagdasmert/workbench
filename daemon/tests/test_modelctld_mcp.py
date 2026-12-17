@@ -111,6 +111,36 @@ class HttpMountTest(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertIn("Origin/Referer", json.loads(out)["error"])
 
+    def _get_health(self) -> tuple[int, dict]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/v1/health")
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read())
+        finally:
+            conn.close()
+
+    def _same_as_http(self, exc: BaseException) -> None:
+        """A failing route answers in-process exactly as it does over HTTP."""
+        from modelctl_mcp.types import RouteCall
+
+        with mock.patch.object(d, "h_health", side_effect=exc):
+            over_http = self._get_health()
+            res = mcp_mount.InProcessRoutes()(RouteCall("GET", "/v1/health"))
+        self.assertEqual((res.status, res.body), over_http)
+
+    @unittest.skipUnless(HAS_S2, "modelctl_mcp is not installed in this venv")
+    def test_api_error_same_as_http(self) -> None:
+        self._same_as_http(d.ApiError("nope", status=409, hint="try later"))
+
+    @unittest.skipUnless(HAS_S2, "modelctl_mcp is not installed in this venv")
+    def test_system_exit_same_as_http(self) -> None:
+        self._same_as_http(SystemExit("modelctl: no such drive"))
+
+    @unittest.skipUnless(HAS_S2, "modelctl_mcp is not installed in this venv")
+    def test_unexpected_exception_same_as_http(self) -> None:
+        self._same_as_http(KeyError("boom"))
+
     @unittest.skipUnless(HAS_S2, "modelctl_mcp is not installed in this venv")
     def test_post_mcp_answers_tools_list(self) -> None:
         status, out = self._post(*_rpc("tools/list"))

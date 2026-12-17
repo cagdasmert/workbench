@@ -102,6 +102,18 @@ class ApiError(Exception):
         self.hint = hint
 
 
+def error_payload(e: BaseException) -> tuple[int, dict]:
+    """The (status, body) a failed route answers with -- over HTTP and in-process (mcp_mount)."""
+    if isinstance(e, ApiError):
+        return e.status, {"error": str(e), **({"hint": e.hint} if e.hint else {})}
+    if isinstance(e, SystemExit):
+        # modelctl's `die()` raises SystemExit. In a CLI that is correct; in
+        # a request handler it would silently kill the thread, so it becomes
+        # an error response instead.
+        return 500, {"error": str(e) or "modelctl exited"}
+    return 500, {"error": f"{type(e).__name__}: {e}"}
+
+
 # ---------------------------------------------------------------------------
 # jobs
 # ---------------------------------------------------------------------------
@@ -1297,15 +1309,8 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_body() if method == "POST" else {}
             payload = self._route(method, parts, query, body)
             self._send(200, payload)
-        except ApiError as e:
-            self._send(e.status, {"error": str(e), **({"hint": e.hint} if e.hint else {})})
-        except SystemExit as e:
-            # modelctl's `die()` raises SystemExit. In a CLI that is correct; in
-            # a request handler it would silently kill the thread, so it becomes
-            # an error response instead.
-            self._send(500, {"error": str(e) or "modelctl exited"})
-        except Exception as e:  # noqa: BLE001
-            self._send(500, {"error": f"{type(e).__name__}: {e}"})
+        except (SystemExit, Exception) as e:  # noqa: BLE001 -- ApiError included
+            self._send(*error_payload(e))
 
     def _guard(self) -> None:
         if self.headers.get("Origin") or self.headers.get("Referer"):
