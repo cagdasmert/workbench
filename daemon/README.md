@@ -6,7 +6,7 @@ routes run as job subprocesses.
 
 | File | Owns | Used by |
 |---|---|---|
-| `modelctl.py` | the catalog: `pull`, `mv`, `rm`, `ls`, `resolve()` | everything |
+| `modelctl.py` | the catalog: `pull`, `mv`, `rm`, `ls`, `link`, `unlink`, `resolve()` | everything |
 | `modelctld.py` | HTTP routes, jobs, the embed worker | every daemon-backed plugin |
 | `mcp_mount.py` | `POST /mcp`: S2 (`modelctl_mcp`) served in-process | MCP clients (sesli) |
 | `asr.py` | mlx-whisper, parakeet-mlx | `transcribe` |
@@ -17,6 +17,13 @@ routes run as job subprocesses.
 
 The full reference, including flags, routes and troubleshooting, is `MANUAL.md` in the vault at
 `02_Projects/Huggingface/`.
+
+## LM Studio links
+
+`modelctl link <repo>` shows a catalog model in LM Studio through a symlink in its model folder (read from
+`~/.lmstudio/settings.json`), so nothing is copied; `modelctl unlink <repo>` removes the link and keeps the model.
+It takes MLX and GGUF weights; `--force` skips that check. `mv` repoints the link and `rm` removes it. After pulling
+a new revision, run `link` again. Files LM Studio downloaded itself, and links made elsewhere, are never touched.
 
 ## Where things live
 

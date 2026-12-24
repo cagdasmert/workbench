@@ -25,6 +25,8 @@ Usage
     modelctl mv black-forest-labs/FLUX.1-schnell internal
     modelctl path black-forest-labs/FLUX.1-schnell
     modelctl rm black-forest-labs/FLUX.1-schnell
+    modelctl link mlx-community/Qwen3-0.6B-4bit      # show it in LM Studio, without a copy
+    modelctl unlink mlx-community/Qwen3-0.6B-4bit
     modelctl serve                         # HTTP transport for GUI clients
 
 From Python
@@ -40,6 +42,7 @@ import concurrent.futures
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -56,6 +59,7 @@ except ModuleNotFoundError:  # py<3.11
 
 CONFIG_PATH = Path(os.environ.get("MODELCTL_CONFIG", Path.home() / ".config" / "modelctl" / "config.toml"))
 SIDECAR = ".modelctl.json"
+LMSTUDIO_HOME = Path.home() / ".lmstudio"
 
 # Friendly modality names -> HF pipeline tags.
 TASK_ALIASES = {
@@ -237,6 +241,69 @@ def read_sidecar(repo_folder: Path) -> dict:
         except Exception:
             pass
     return {}
+
+
+# ---------------------------------------------------------------------------
+# LM Studio links
+#
+# LM Studio looks for models in <its folder>/<publisher>/<name>. A symlink there
+# to the snapshot shows it a catalog model without a second copy. Only links into
+# a model's own cache folder are ever changed: real files are LM Studio's.
+# ---------------------------------------------------------------------------
+
+
+def lmstudio_dir() -> Path:
+    """LM Studio's model folder: the one chosen in its settings, else its default."""
+    try:
+        chosen = json.loads((LMSTUDIO_HOME / "settings.json").read_text()).get("downloadsFolder")
+    except (OSError, ValueError, AttributeError):
+        chosen = None
+    return Path(chosen).expanduser() if chosen else LMSTUDIO_HOME / "models"
+
+
+def lmstudio_link(repo: str, must_exist: bool = False) -> Path:
+    """Where LM Studio expects `repo`."""
+    folder = lmstudio_dir()
+    if must_exist and not folder.is_dir():
+        die(f"LM Studio's model folder {folder} is not available (LM Studio not installed, or drive not mounted?)")
+    return folder / repo
+
+
+def links_into(link: Path, repo_folder: Path) -> bool:
+    """Whether `link` is a symlink into this copy of the model, even one that is gone."""
+    return link.is_symlink() and Path(os.readlink(link)).is_relative_to(repo_folder)
+
+
+def is_ours(link: Path, repo: str) -> bool:
+    """Whether `link` is a symlink into a cache folder of `repo`, on any drive."""
+    return link.is_symlink() and folder_for(repo) in Path(os.readlink(link)).parts
+
+
+def point_link(link: Path, snap: Path) -> None:
+    """Create the link, or repoint it in one step, so LM Studio never finds it missing."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    tmp = link.with_name(f".{link.name}.{os.getpid()}.tmp")
+    tmp.symlink_to(snap)
+    os.replace(tmp, link)
+
+
+def runs_in_lmstudio(snap: Path) -> bool:
+    """GGUF weights, or safetensors saved for MLX."""
+    if any(snap.glob("*.gguf")):
+        return True
+    if not (snap / "config.json").exists():
+        return False
+    for weights in sorted(snap.glob("*.safetensors"))[:1]:
+        try:
+            with open(weights, "rb") as f:
+                (length,) = struct.unpack("<Q", f.read(8))
+                if length > 100_000_000:      # the format's own limit for a header
+                    return False
+                header = json.loads(f.read(length))
+            return (header.get("__metadata__") or {}).get("format") == "mlx"
+        except (OSError, ValueError, AttributeError, struct.error):
+            return False
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -592,11 +659,13 @@ def cmd_path(args):
 def _rsync(src: Path, dst: Path, dereference: bool, exclude_blobs: bool) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if shutil.which("rsync"):
-        cmd = ["rsync", "-a", "--info=progress2"]
+        # macOS ships openrsync, which has no --info.
+        version = subprocess.run(["rsync", "--version"], capture_output=True, text=True).stdout
+        cmd = ["rsync", "-a", "--progress" if "openrsync" in version else "--info=progress2"]
         if dereference:
             cmd.append("-L")
         if exclude_blobs:
-            cmd += ["--exclude", "blobs/***"]
+            cmd += ["--exclude", "/blobs"]
         cmd += [str(src) + "/", str(dst) + "/"]
         subprocess.run(cmd, check=True)
     else:
@@ -649,6 +718,13 @@ def cmd_mv(args):
     if args.keep:
         print(f"\ncopied, source kept at {src_folder}")
         return
+    link = lmstudio_link(args.repo)
+    if links_into(link, src_folder):          # before the source goes, so the link always works
+        try:
+            point_link(link, dst_snap)
+            print(f"\nLM Studio link now points to {dest_name}")
+        except OSError as e:
+            print(f"\ncould not update the LM Studio link ({e}). Run:  modelctl link {args.repo}", file=sys.stderr)
     try:
         shutil.rmtree(src_folder)
     except OSError as e:
@@ -674,8 +750,44 @@ def cmd_rm(args):
         if ans != "y":
             print("aborted")
             return
+    link = lmstudio_link(args.repo)
+    if links_into(link, folder):              # first, so LM Studio never sees a half-deleted model
+        link.unlink()
+        print("removed its LM Studio link")
     shutil.rmtree(folder)
     print(f"deleted {args.repo} ({human(size)} freed on {loc})")
+
+
+def cmd_link(args):
+    """Show a model in LM Studio. Running it again repoints the link, e.g. after a new revision was pulled."""
+    snap = resolve(args.repo)
+    if snap is None:
+        die(f"{args.repo} not downloaded. Run:  modelctl pull {args.repo}")
+    snap = Path(snap)
+    link = lmstudio_link(args.repo, must_exist=True)
+    if (link.exists() or link.is_symlink()) and not is_ours(link, args.repo):
+        die(f"{link} already exists and is not a modelctl link; left as it is")
+    if not args.force and not runs_in_lmstudio(snap):
+        die(f"{args.repo} does not look like a model LM Studio can run (it needs MLX or GGUF weights). "
+            "Use --force to link it anyway.")
+    if link.is_symlink() and Path(os.readlink(link)) == snap:
+        print(f"already linked: {link}")
+        return
+    try:
+        point_link(link, snap)
+    except OSError as e:
+        die(f"could not create the link: {e}")
+    print(f"linked {link}\n    -> {snap}")
+
+
+def cmd_unlink(args):
+    """Take a model out of LM Studio. The model itself stays."""
+    link = lmstudio_link(args.repo, must_exist=True)
+    if not is_ours(link, args.repo):
+        die(f"{link} is not a modelctl link; left as it is" if link.exists() or link.is_symlink()
+            else f"{args.repo} is not linked")
+    link.unlink()
+    print(f"unlinked {args.repo} from LM Studio; the model is still in the catalog")
 
 
 def _ollama_list() -> list[str]:
@@ -892,6 +1004,15 @@ def main(argv=None):
     s.add_argument("repo")
     s.add_argument("-y", "--yes", action="store_true")
     s.set_defaults(func=cmd_rm)
+
+    s = sub.add_parser("link", help="show a model in LM Studio without copying it")
+    s.add_argument("repo")
+    s.add_argument("--force", action="store_true", help="link it even if LM Studio may not be able to run it")
+    s.set_defaults(func=cmd_link)
+
+    s = sub.add_parser("unlink", help="remove a model's LM Studio link, keeping the model")
+    s.add_argument("repo")
+    s.set_defaults(func=cmd_unlink)
 
     s = sub.add_parser("export", help="snapshot the catalog to JSON (do this before reformatting)")
     s.add_argument("-o", "--output")
